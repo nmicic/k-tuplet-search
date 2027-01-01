@@ -9,7 +9,7 @@ residue class or a word of consecutive positions on a line.
 
 ## Two views of the same rejection
 
-Consider the `KT18_P0` example from the [analyzer](../visualizations/README.md).
+[Open this `KT18_P0` example in the interactive analyzer](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html?n=1906230835046648293290043&offsets=0%2C4%2C6%2C10%2C16%2C18%2C24%2C28%2C30%2C34%2C40%2C46%2C48%2C54%2C58%2C60%2C66%2C70&fmt=dec) or follow the two grids below.
 
 ```text
 n = 1906230835046648293290043

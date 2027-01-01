@@ -1,12 +1,14 @@
 # k-Tuplet Prime Search
 
+**[Open the interactive k-tuplet visualization on GitHub Pages](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html)** · [Examples and controls](visualizations/README.md)
+
 Search for a starting prime `n` such that every `n + h` in a given pattern is
 prime. The [catalogue](src/common/ktuplet_pattern.c) contains 97 patterns
 from 3 to 28 primes, including reflections. **CUDA v10.1** is the default
 engine. **CPU v9** provides a way to reproduce the search on small intervals
 and compare eight filtering algorithms without a GPU.
 
-[Run CUDA v10.1](src/cuda/V10.md) · [Run CPU v9](src/cpu/v9/README.md) · [How the sieve works](docs/ALGORITHM.md) · [Tests](TESTING.md) · [Interactive analyzer](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html)
+[Run CUDA v10.1](src/cuda/V10.md) · [Run CPU v9](src/cpu/v9/README.md) · [How the sieve works](docs/ALGORITHM.md) · [Tests](TESTING.md)
 
 ## December 2026 results
 
@@ -19,7 +21,7 @@ four across all patterns of the same size, diameter and digit count.
 
 The larger KT19 starts at `1286525836718182198236532704157`. Its 19
 consecutive primes have diameter 76.
-You can reproduce the find below or [inspect it in the analyzer](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html?n=1286525836718182198236532704157&offsets=0%2C4%2C6%2C10%2C12%2C16%2C24%2C30%2C34%2C40%2C42%2C46%2C52%2C54%2C60%2C66%2C70%2C72%2C76&fmt=dec).
+[Explore the 19 primes in the analyzer](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html?n=1286525836718182198236532704157&offsets=0%2C4%2C6%2C10%2C12%2C16%2C24%2C30%2C34%2C40%2C42%2C46%2C52%2C54%2C60%2C66%2C70%2C72%2C76&fmt=dec).
 
 ## Reproduce the KT19
 
@@ -97,7 +99,7 @@ explains the comparison, the earlier v8 measurements and the limits of each.
 - [Builds and source layout](src/README.md) and [test suites](TESTING.md)
 - [Pattern enumeration](docs/PATTERN_TOOLS.md) and [PARI/GP library](gp/HOWTO_kt_lib_v1.md)
 - [Historical replay corpus](known/README.md) and [ten additional controls](src/cpu/v9/largest_extra.tsv), separate from the December finds
-- [Local analyzer](visualizations/README.md) and [record import tools](tools/README.md)
+- [Analyzer source](visualizations/k-tuplet-analyzer/index.html) and [record import tools](tools/README.md)
 - Norman Luhn’s [tuple history tables](https://pzktupel.de/KTHIST/) and [patterns and Hardy–Littlewood constants](https://pzktupel.de/ktpatt_hl.php)
 
 Nenad Mićić <nenad@micic.be>, Belgium · [Apache License 2.0](LICENSE) · [Notice](NOTICE)

@@ -1,26 +1,24 @@
-# visualizations/ - browser-side analysis tools
+# Interactive k-tuplet analyzer
 
-This directory contains standalone visualization and exploration assets.
+**[Open the analyzer on GitHub Pages](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html)**
 
-## Tools
+Enter a starting integer and select a matching pattern, or open a worked example.
 
-| Path | Purpose |
+| Example | What to look for |
 |---|---|
-| `k-tuplet-analyzer/index.html` | Interactive k-tuplet pattern analyzer |
+| [December KT19](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html?n=1286525836718182198236532704157&offsets=0%2C4%2C6%2C10%2C12%2C16%2C24%2C30%2C34%2C40%2C42%2C46%2C52%2C54%2C60%2C66%2C70%2C72%2C76&fmt=dec) | The 19 primes run from the starting prime through offset 76. The CRT grid highlights the starting residue for each small prime. |
+| [KT18 from the sieve guide](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html?n=1906230835046648293290043&offsets=0%2C4%2C6%2C10%2C16%2C18%2C24%2C28%2C30%2C34%2C40%2C46%2C48%2C54%2C58%2C60%2C66%2C70&fmt=dec) | In Composite Proximity, follow the +2 column. Nine members become multiples of 3. The CRT grid combines those failures into one forbidden starting residue. |
 
-## Usage
+Use **Share** to copy a link with the starting value, offsets and number format.
+The [December results](../results/2026-12/README.md) link each of the eight
+starts above the earlier highs to its own view. The [sieve guide](../docs/ALGORITHM.md)
+explains how the two grids relate to the CUDA kernels.
 
-Open the HTML file directly in a browser:
+## Run locally
 
-```bash
-xdg-open visualizations/k-tuplet-analyzer/index.html
-```
+Open [index.html](k-tuplet-analyzer/index.html) in a browser. The page loads
+React, React DOM and Babel from cdnjs and runs the calculations in the browser.
+No local web server or CUDA installation is required.
 
-If `xdg-open` is unavailable, open the file manually from your browser. The
-visualization is static HTML/JavaScript and does not require a local server.
-
-## Notes
-
-The analyzer is a convenience UI for understanding forbidden residues,
-admissibility, and pattern structure. Use the engine catalog and
-`tools/patterns/` scripts for generated machine-readable data.
+For independent proof of the campaign results, use the
+[PARI/GP verification script](../results/2026-12/verify.py).
