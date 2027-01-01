@@ -1,5 +1,7 @@
 # k-Tuplet Prime Search
 
+**Zenodo** · v0.2.0 · [DOI 10.5281/zenodo.25879205](https://doi.org/10.5281/zenodo.25879205) · [All versions](https://doi.org/10.5281/zenodo.25879204)
+
 **[Open the interactive k-tuplet visualization on GitHub Pages](https://nmicic.github.io/k-tuplet-search/visualizations/k-tuplet-analyzer/index.html)** · [Examples and controls](visualizations/README.md)
 
 Search for a starting prime `n` such that every `n + h` in a given pattern is
