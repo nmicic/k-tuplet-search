@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "Cite the release used for a search or verification and identify the tuple pattern."
+type: software
+version: "0.2.0"
+title: "Prime k-tuplet search (k-tuplet-search)"
+repository-code: "https://github.com/nmicic/k-tuplet-search"
+authors:
+  - family-names: "Mićić"
+    given-names: "Nenad"
+    country: "BE"
+    orcid: "https://orcid.org/0009-0005-6816-8621"
+license: Apache-2.0
+abstract: >-
+  The CUDA v10.1 and CPU v9 engines search for prime tuples with a given
+  pattern of offsets. The December 2026 results include 40 tuples of
+  sizes 13 through 19, with patterns, comparison tables and verification
+  tools for the prime terms and the gaps between them.
+keywords:
+  - prime k-tuples
+  - prime constellations
+  - computational number theory
+  - CUDA
