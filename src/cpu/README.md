@@ -1,22 +1,38 @@
-> **Status:** Initial CPU implementation from the early stages of this project.
-> This engine has not been extensively tested — development focus shifted to
-> `src/cuda/kt_filter_v8.cu` which carries all production features (checkpoint/resume,
-> exhaustive mode, extended wheel, GPU-scale throughput). The CPU engine may have
-> latent bugs. Use it as a reference for the filter math or for low-volume
-> verification on machines without a CUDA-capable GPU.
+# CPU search and verification
 
-# kt_gmp_v1 — k-Tuplet CPU Search Engine
+Use [CPU v9](v9/README.md) to replay known starts or compare filters on the
+same interval. It uses C++17 and GMP and builds without the CUDA toolkit.
+From the repository root, run
 
-Port of `cunningham-chain-search/src/cpu/cc_gmp_v34_bit-vector_10.c` retargeted
-from Cunningham chains to prime k-tuplets. Filter equivalence makes this a port,
-not a rewrite — the v34 sieve discipline is preserved; the math is swapped.
+```sh
+make -C src/cpu/v9 test
+src/cpu/v9/kt_filter_v9 --pattern KT19_P0 --wheel-expr '37#' --tiles 64 \
+    --tile-at 1286525836718182198236532704157 --variant hybrid
+```
+
+This checks a December 2026 KT19 find. The program writes the hit to
+standard error and stage counts to standard output. Use `--variant v8` on
+the same tiles for the scalar baseline. For resumable searches, see the
+[CUDA engines](../cuda/README.md).
+
+CUDA v5 and v8 are legacy implementations. In v5, most starts fail the
+wheel membership test. In v8, the program lists only admissible offsets
+but repeats the small-prime tests for each tile. The v9 hybrid filter
+keeps one offset fixed and tests up to 64 tiles in a single word.
+
+## Legacy CPU engine · kt_gmp_v1
+
+The remaining sections describe the original C engine, `kt_search`. It
+adapts the sieve in Cunningham chain search v34 to additive offsets.
+Its options and checkpoint format apply only to this older program.
+It has had limited testing.
 
 ## Build
 
 ```bash
 cd src/cpu
 make            # builds ./kt_search
-make test       # runs the 50-test unit suite
+make test       # runs the legacy unit tests
 make smoke      # runs --smoke for KT22_P0 / KT23_P0 / KT24_P0
 ```
 
@@ -70,23 +86,19 @@ Per-tile baseline is computed once and updated incrementally between tiles
 
 ## Verification
 
-Survivors of the full filter cascade are verified by testing primality of every
-`n + b_i` via `mpz_probab_prime_p(_, 25)` (BPSW + 25 strong-MR rounds). Native
-u128 Montgomery is included (matches v34's `mont_powm` math) and used by the
-unit tests, but not on the hot verification path — record bases reach 100+ bits,
-which is comfortably within u128 range, but BPSW gives near-certainty cheap
-enough to use unconditionally.
+For each surviving start `n`, the shared verifier in
+[`kt_verify.c`](../common/kt_verify.c) calls GMP’s
+`mpz_probab_prime_p(_, 25)` on every member `n + b_i`. A hit here is
+a probable-prime result. Use an independent primality proof before
+reporting a record.
 
-### Optimization: Fermat-2 prefilter (`--opt-fermat`, default ON)
+### Fermat-2 prefilter (`--opt-fermat`, default ON)
 
-A single Fermat base-2 PRP test (`2^(n-1) mod n == 1`, one `mpz_powm`) screens
-each candidate's k members ahead of BPSW. The vast majority of survivors are
-composite at the first member; one Fermat call rejects them at a fraction of
-the cost of a full BPSW + 25 strong-MR. Only candidates whose every member
-passes Fermat then go through `mpz_probab_prime_p(_, 25)` exactly as before.
+For each member `m`, the prefilter checks `2^(m-1) mod m == 1` with
+`mpz_powm`. The first failure rejects the candidate. A tuple that
+passes still goes through the full GMP check above.
 
-Certification is unchanged: every reported tuple still has BPSW + 25 MR on
-each member. Disable with `--no-opt-fermat` for A/B comparison or debugging.
+Disable the prefilter with `--no-opt-fermat` for comparison.
 Per-thread Fermat scratch (`mpz_t r, nm1`) is held in `__thread` storage so
 there is no `mpz_init`/`mpz_clear` cost per call. `--bench-jsonl` rows include
 `fermat_tests`, `fermat_rejects`, and `opt_fermat` fields.
@@ -98,8 +110,8 @@ calls the in-tree u128 Montgomery (`fermat_base2_mont` → `mont_powm`) instead
 of `mpz_powm`. The 124-bit gate (computed once per candidate from
 `n + max_offset`) leaves clear headroom against the `n < 2^127` assert in
 `mont_ctx_init`; above the gate, and when this flag is OFF, the Fermat path
-runs `fermat_base2_gmp` unchanged. BPSW certification is unaffected — every
-survivor still goes through `mpz_probab_prime_p(_, 25)`.
+runs `fermat_base2_gmp` unchanged. Every survivor still
+goes through `mpz_probab_prime_p(_, 25)`.
 
 **Why default OFF on this engine.** The CPU search hot path is sieve-bound at
 the bit ranges where the gate fires (~13–16 M cand/s vs. 16 K verifier-entries/s
@@ -109,12 +121,9 @@ only a small fraction of CPU. At 64 bits, GMP's `mpz_powm` hits its tuned
 that pays a `compute_r_and_r2` setup per candidate. The Phase 4b-#3 A/B at
 64 bits measured Mont-Fermat at ~0.97–1.02× of GMP-Fermat — no net headroom.
 
-The implementation is kept (and exercised by T53) as a **reference for the
-upcoming GPU port**, where every device candidate is a fixed-width integer
-and a Montgomery Fermat is the natural primitive — `mont_mul`/`mont_powm`
-here are the canonical scalar reference. Enable on the CPU side with
-`--opt-mont-fermat` for ad-hoc experiments; bench JSONL gains
-`fermat_mont_tests` (count of mont-served calls) and `opt_mont_fermat`.
+Test T53 exercises the scalar two-limb implementation. The
+`--opt-mont-fermat` option adds `fermat_mont_tests` and
+`opt_mont_fermat` fields to the benchmark JSONL.
 
 ### Optimization: read-side prefetch in bit-vector L2 build (`--opt-prefetch`, default ON)
 
@@ -194,10 +203,10 @@ candidates — typically larger primorials or patterns with leakier early stages
 --no-line-sieve        disable line-sieve stage
 --no-bitvec            disable Armitage bit-vector L2 filter (forced off; debug / A-B compare)
 --bitvec               force-enable bit-vector even at low wheel size (overrides auto-disable)
---no-opt-fermat        disable Fermat-2 PRP prefilter ahead of BPSW (default ON)
+--no-opt-fermat        disable Fermat-2 prefilter ahead of GMP (default ON)
 --opt-fermat           force-enable Fermat-2 PRP prefilter (this is the default)
---no-opt-mont-fermat   disable u128 Montgomery backend for Fermat (gates at 124 bits)
---opt-mont-fermat      force-enable u128 Montgomery Fermat backend (this is the default)
+--no-opt-mont-fermat   disable u128 Montgomery backend for Fermat (124-bit gate)
+--opt-mont-fermat      enable u128 Montgomery Fermat backend (default OFF)
 --no-opt-prefetch      disable read-side __builtin_prefetch in bit-vector L2 build
 --opt-prefetch         force-enable prefetch hint (this is the default)
 --no-opt-bitscan       disable __builtin_ctzll survivor iteration in bit-vector hot loop

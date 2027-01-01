@@ -4,7 +4,13 @@ __pycache__/
 *.pyc
 tools/patterns/pattern_enum
 
+# local files
+.DS_Store
+
 # build artifacts
+src/cpu/v9/kt_filter_v9
+src/cpu/v9/test_v7r
+src/cpu/v9/*.d
 *.o
 *.so
 *.a
@@ -15,6 +21,8 @@ src/cuda/kt_filter_v5
 src/cuda/kt_filter_v6
 src/cuda/kt_filter_v7
 src/cuda/kt_filter_v8
+src/cuda/kt_filter_v9
+src/cuda/kt_filter_v10
 src/cuda/kt_filter_v8_*
 src/cuda/kt_filter_v8_s5
 
@@ -28,8 +36,5 @@ novel_records*.jsonl
 # generated benchmark / observability outputs
 bench/
 
-# Claude Code session state
-.claude/
-
-# Ephemeral review reports (delete after reading)
+# Local review drafts
 report_prior_publish.md

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="308" viewBox="0 0 920 308" role="img" aria-labelledby="title description">
+<title id="title">From a membership probe to a vector of positions</title>
+<desc id="description">v5 visits every integer, v8 visits admissible offsets, v9 tests a word and v10.1 tests eight words.</desc>
+<g font-family="Arial, Helvetica, sans-serif">
+<rect x="0" y="0" width="920" height="308" rx="12" fill="#f4f8f6" stroke="none" stroke-width="1"/>
+<text x="20" y="33" font-size="20" fill="#006556" font-weight="700" text-anchor="start">Engine</text>
+<text x="135" y="33" font-size="20" fill="#006556" font-weight="700" text-anchor="start">Input to one thread</text>
+<text x="594" y="33" font-size="20" fill="#006556" font-weight="700" text-anchor="start">Work per thread</text>
+<rect x="20" y="47" width="878" height="1" rx="3" fill="#c5dcd4" stroke="none" stroke-width="1"/>
+<text x="20" y="83" font-size="21" fill="#122f33" font-weight="700" text-anchor="start">v5</text>
+<text x="135" y="83" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">1 integer</text>
+<rect x="422" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="438" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="454" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="470" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="486" y="67" width="13" height="18" rx="3" fill="#973912" stroke="none" stroke-width="1"/>
+<rect x="502" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="518" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="534" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="550" y="67" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<text x="594" y="83" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">Look up wheel membership</text>
+<rect x="20" y="107" width="878" height="1" rx="3" fill="#c5dcd4" stroke="none" stroke-width="1"/>
+<text x="20" y="143" font-size="21" fill="#122f33" font-weight="700" text-anchor="start">v8</text>
+<text x="135" y="143" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">1 admitted offset in a tile</text>
+<rect x="422" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="438" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="454" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="470" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="486" y="127" width="13" height="18" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="502" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="518" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="534" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<rect x="550" y="127" width="13" height="18" rx="3" fill="#d7e3dd" stroke="none" stroke-width="1"/>
+<text x="594" y="143" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">Sieve one position</text>
+<rect x="20" y="167" width="878" height="1" rx="3" fill="#c5dcd4" stroke="none" stroke-width="1"/>
+<text x="20" y="203" font-size="21" fill="#122f33" font-weight="700" text-anchor="start">v9</text>
+<text x="135" y="203" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">1 offset across up to 64 tiles</text>
+<rect x="422" y="181" width="140" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<text x="492" y="203" font-size="19" fill="#ffffff" font-weight="700" text-anchor="middle">64 bits</text>
+<text x="594" y="203" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">Apply a 64-bit mask</text>
+<rect x="20" y="227" width="878" height="1" rx="3" fill="#c5dcd4" stroke="none" stroke-width="1"/>
+<text x="20" y="263" font-size="21" fill="#122f33" font-weight="700" text-anchor="start">v10.1</text>
+<text x="135" y="263" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">1 entry along a residue line</text>
+<rect x="422" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="440" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="458" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="476" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="494" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="512" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="530" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<rect x="548" y="241" width="15" height="30" rx="3" fill="#006556" stroke="none" stroke-width="1"/>
+<text x="594" y="263" font-size="20" fill="#122f33" font-weight="400" text-anchor="start">Update eight 32-bit words</text>
+<text x="20" y="294" font-size="19" fill="#456460" font-weight="400" text-anchor="start">The last two rows show the same operation applied to many positions at once.</text>
+</g>
+</svg>

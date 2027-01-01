@@ -1,10 +1,7 @@
-# CUDA CLI Reference
+# Legacy CUDA v8 command line
 
-This is the long-form reference for `src/cuda/kt_filter_v8`, the production GPU
-engine. The built-in `--help` output is intentionally compact; this file
-explains the operational meaning of each public option.
-
-Build first:
+For the current CLI see [CUDA v10.1](../src/cuda/V10.md). The options below
+apply to `kt_filter_v8`.
 
 ```bash
 cd src/cuda

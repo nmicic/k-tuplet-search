@@ -1,0 +1,943 @@
+--- a/src/cuda/kt_filter_v10.cu
++++ b/src/cuda/kt_filter_v10.cu
+@@ -74,6 +74,7 @@
+ #include <inttypes.h>
+ #include <limits.h>
+ #include <math.h>
++#include <poll.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdarg.h>
+@@ -121,7 +122,7 @@
+ typedef unsigned __int128 u128;
+
+ #define V10_NAME            "kt_filter_v10"
+-#define V10_VERSION         "10.1"
++#define V10_VERSION         "10.2"
+ #define CKPT_MAGIC          V10_NAME " checkpoint 2"   /* check line, output hash, counts */
+
+ #define LATTICE_PRIME_CAP   97u         /* 97# < 2^121, 101# > 2^127           */
+@@ -145,6 +146,43 @@
+  * Utilities
+  * ====================================================================== */
+
++static double now_sec(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++}
++
++static void sleep_sec(double s)
++{
++    struct timespec ts;
++    ts.tv_sec = (time_t)s;
++    ts.tv_nsec = (long)((s - (double)ts.tv_sec) * 1e9);
++    nanosleep(&ts, NULL);
++}
++
++/* The end of the process. Once an exit status is set here, the guard thread
++ * (guard_main) ends the process with it at the deadline, whatever the other
++ * threads are blocked on: a console that nobody reads, a file system that
++ * does not answer, a GPU call that never returns. */
++#define END_GRACE 2.0               /* seconds for the last console writes of a failing run */
++static std::atomic<int> g_end_status(-1);
++static std::atomic<double> g_end_deadline(0.0);
++static std::atomic<bool> g_guard_on(false);
++
++/* The process ends with `status` within `grace` seconds from the first call.
++ * A failure replaces the status 0 of an ordinary exit that is under way. */
++static void end_arm(int status, double grace)
++{
++    double unset = 0.0;
++    g_end_deadline.compare_exchange_strong(unset, now_sec() + grace);
++    int cur = g_end_status.load();
++    while ((cur < 0 || (cur == 0 && status != 0)) && !g_end_status.compare_exchange_weak(cur, status)) {
++    }
++    /* Before the guard thread runs, the default action of SIGALRM ends the process. */
++    if (!g_guard_on.load()) alarm((unsigned)grace + 1);
++}
++
+ /* Ends the process at once: the console buffers, then _exit(). exit() would
+  * destroy the work queue while analysis threads wait on it, which can block
+  * for ever, and any thread may get here. Nothing on disk needs tidying: the
+@@ -153,7 +191,7 @@
+ __attribute__((noreturn))
+ static void end_now(int status)
+ {
+-    alarm(20);                      /* a console that blocks must not keep the process */
++    end_arm(status, END_GRACE);     /* a console that blocks must not keep the process */
+     fflush(stdout);
+     fflush(stderr);
+     _exit(status);
+@@ -163,6 +201,7 @@
+ __attribute__((noreturn, format(printf, 1, 2)))
+ static void die(const char *fmt, ...)
+ {
++    end_arm(2, END_GRACE);          /* first: the message itself may block */
+     va_list ap;
+     va_start(ap, fmt);
+     fprintf(stderr, "error: ");
+@@ -177,6 +216,7 @@
+ __attribute__((noreturn, format(printf, 1, 2)))
+ static void fail(const char *fmt, ...)
+ {
++    end_arm(4, END_GRACE);
+     va_list ap;
+     va_start(ap, fmt);
+     fprintf(stderr, "\nerror: ");
+@@ -232,21 +272,6 @@
+     return b;
+ }
+
+-static double now_sec(void)
+-{
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+-}
+-
+-static void sleep_sec(double s)
+-{
+-    struct timespec ts;
+-    ts.tv_sec = (time_t)s;
+-    ts.tv_nsec = (long)((s - (double)ts.tv_sec) * 1e9);
+-    nanosleep(&ts, NULL);
+-}
+-
+ /* --- mpz <-> unsigned __int128 (needs 64-bit limbs; checked in main) --- */
+
+ static u128 mpz_get_u128(const mpz_t z)
+@@ -853,8 +878,9 @@
+  * sweep. */
+ typedef struct {
+     u64 end;
+-    u128 pos;                   /* a lane of a 95-bit band has more than 2^64 positions */
+-    u64 surv, prp, cand, hits;
++    /* 128 bits: a lane of a 95-bit band has more than 2^64 positions, and a
++     * sweep for a small k keeps more than 2^64 of them. */
++    u128 pos, surv, prp, cand, hits;
+ } tally_t;
+ static std::deque<tally_t> g_tally;         /* by increasing end */
+ static std::mutex g_tally_m;
+@@ -889,10 +915,84 @@
+     return g_tally.front();
+ }
+ static atomic_int g_running;
+-/* Counts finished batches and analysed candidate blocks: the monitor ends
+- * the run when it stands still for --stall-timeout seconds. */
++/* Counts finished batches and analysed candidate blocks. */
+ static std::atomic<u64> g_progress;
++/* Counts the rounds of the monitor and the steps of finish_run(). */
++static std::atomic<u64> g_beat;
++/* Above 0 while a search runs or ends: the guard then fails the run when
++ * g_progress or g_beat stands still for --stall-timeout seconds. */
++static std::atomic<int> g_watch;
+
++/* A step was made that is neither a batch nor a round of the monitor: the
++ * next one gets a full --stall-timeout. */
++static void alive(void)
++{
++    g_progress.fetch_add(1, std::memory_order_relaxed);
++    g_beat.fetch_add(1, std::memory_order_relaxed);
++}
++
++/* Prints why the guard ends the run. A thread of its own: the message may
++ * block, and the guard must stay free to end the process at the deadline. */
++static void *stall_report(void *arg)
++{
++    const double *v = (const double *)arg;
++    if (v[1] > 0)
++        fail("no progress for %.0f s (--stall-timeout): no batch finished. The GPU or its driver hangs, or "
++             "nobody reads this program's stdout. The checkpoint keeps the last safe state", v[0]);
++    fail("no progress for %.0f s (--stall-timeout): a write to the output, the checkpoint or the console does "
++         "not return. The checkpoint keeps the last safe state", v[0]);
++}
++
++/*
++ * The guard thread. It takes no lock and writes nothing, so it runs whatever
++ * the other threads are blocked on. It does two things.
++ *
++ * Watchdog. While a search runs, a batch takes milliseconds to seconds and
++ * the monitor makes a round every 50 ms. When no batch ends, or the monitor
++ * stands still, for --stall-timeout seconds, the run fails with status 4: a
++ * GPU call hangs, or a write blocks (a pipe that nobody reads, a file system
++ * that does not answer). Failing loses nothing, the checkpoint is safe, and
++ * a scheduler can retry. Time in which the process did not run at all (a
++ * SIGSTOP, a frozen container) is not a stall: at most one second is counted
++ * between two looks.
++ *
++ * Deadline. Once an exit status is set (end_arm), the process ends with it
++ * at the deadline even when its last console writes block.
++ */
++static void *guard_main(void *arg)
++{
++    (void)arg;
++    static double report[2];
++    double last = now_sec(), still_work = 0, still_beat = 0;
++    u64 work = g_progress.load(), beat = g_beat.load();
++    bool reported = false;
++    for (;;) {
++        sleep_sec(0.05);
++        const double t = now_sec();
++        const int status = g_end_status.load();
++        if (status >= 0 && t >= g_end_deadline.load()) _exit(status);
++        const double dt = t - last < 1.0 ? t - last : 1.0;
++        last = t;
++        const u64 w = g_progress.load(std::memory_order_relaxed), b = g_beat.load(std::memory_order_relaxed);
++        const bool watch = g_watch.load() > 0;
++        still_work = watch && w == work ? still_work + dt : 0;
++        still_beat = watch && b == beat ? still_beat + dt : 0;
++        work = w;
++        beat = b;
++        if (!watch || reported || status >= 0) continue;
++        const double limit = C.stall_timeout;
++        if (limit > 0 && (still_work > limit || still_beat > limit)) {
++            reported = true;
++            report[0] = still_work > still_beat ? still_work : still_beat;
++            report[1] = still_work > limit ? 1 : 0;
++            end_arm(4, END_GRACE);
++            pthread_t th;
++            if (pthread_create(&th, NULL, stall_report, report) != 0) _exit(4);
++        }
++    }
++    return NULL;
++}
++
+ static pthread_mutex_t g_out_lock = PTHREAD_MUTEX_INITIALIZER;
+ static FILE *g_out;
+ static u64 g_found_total;
+@@ -1014,7 +1114,54 @@
+ {
+     char *m = xsprintf("%s; stopping, the checkpoint is not advanced", msg);
+     io_stop(m);
++    free(m);
++}
++
++/* stdout carries the finds and the certificate. 1: a line can be written
++ * now; 0: it would block (a pipe that is full); -1: closed or broken. */
++static int stdout_state(void)
++{
++    struct pollfd p;
++    p.fd = STDOUT_FILENO;
++    p.events = POLLOUT;
++    p.revents = 0;
++    if (poll(&p, 1, 0) < 0) return 1;           /* cannot tell: the next write decides */
++    if (p.revents & (POLLERR | POLLNVAL)) return -1;
++    return (p.revents & POLLOUT) ? 1 : 0;
++}
++
++/* Before any work: stdout cannot take the finds and the certificate. Exit status 3. */
++__attribute__((noreturn))
++static void stdout_die(void)
++{
++    end_arm(3, END_GRACE);
++    fprintf(stderr, "error: stdout is closed or cannot be written. It carries the finds and the certificate: "
++                    "send it to a file, to a pipe that is read, or to /dev/null\n");
++    end_now(3);
++}
++
++/* True while the open output is still the file at its path. A file that was
++ * renamed, removed or replaced goes on taking this run's writes, but nobody
++ * finds them under the name that the user and the checkpoint know. */
++static bool out_in_place(void)
++{
++    if (!g_out_regular) return true;            /* a pipe or a device has no place to lose */
++    struct stat own, named;
++    if (fstat(fileno(g_out), &own) != 0) return false;
++    /* A checkpointed sweep opened the file under its own name, not through a link. */
++    if ((g_out_path ? lstat(g_out_path, &named) : stat(C.output, &named)) != 0) return false;
++    return own.st_dev == named.st_dev && own.st_ino == named.st_ino;
++}
++
++/* Stops the run when the output is not in place any more. Under g_out_lock. */
++static bool out_check_place(void)
++{
++    if (out_in_place()) return true;
++    char *m = xsprintf("output %s was renamed, removed or replaced during the run: the file that this run "
++                       "writes to no longer has that name", C.output);
++    io_fail_text(m);
+     free(m);
++    return false;
+ }
+
+ /* The output helpers run under g_out_lock (or before the workers start).
+@@ -1447,12 +1594,13 @@
+ static bool write_checkpoint(const tally_t &t, u64 out_bytes, u64 out_hash)
+ {
+     char *params = checkpoint_params();
+-    char dec[40];
++    char dec[5][40];
+     char *body = xsprintf("%s\nparams %s\nnext_unit %" PRIu64 "\ntotal_units %" PRIu64 "\npositions %s"
+-                          "\nsurvivors %" PRIu64 "\nprp %" PRIu64 "\ncandidates %" PRIu64 "\nhits %" PRIu64
++                          "\nsurvivors %s\nprp %s\ncandidates %s\nhits %s"
+                           "\noutput %s\noutput_bytes %" PRIu64 "\noutput_hash %016" PRIx64 "\n",
+-                          CKPT_MAGIC, params, t.end, g_total_units, u128_dec(t.pos, dec), t.surv, t.prp, t.cand,
+-                          t.hits, g_out_path, out_bytes, out_hash);
++                          CKPT_MAGIC, params, t.end, g_total_units, u128_dec(t.pos, dec[0]),
++                          u128_dec(t.surv, dec[1]), u128_dec(t.prp, dec[2]), u128_dec(t.cand, dec[3]),
++                          u128_dec(t.hits, dec[4]), g_out_path, out_bytes, out_hash);
+     free(params);
+     char *tmp = xsprintf("%s.XXXXXX", C.checkpoint);
+     const int fd = mkstemp(tmp);
+@@ -1494,6 +1642,7 @@
+         io_fail_text("the output file was changed by another program");
+         ok = false;
+     }
++    ok = ok && out_check_place();
+     const u64 bytes = g_out_size, hash = g_out_hash;
+     pthread_mutex_unlock(&g_out_lock);
+     return ok && write_checkpoint(t, bytes, hash);
+@@ -1513,8 +1662,7 @@
+
+ typedef struct {
+     u64 next, total, out_bytes, out_hash;
+-    u128 pos;                               /* counts of the units below next */
+-    u64 surv, prp, cand, hits;
++    u128 pos, surv, prp, cand, hits;        /* counts of the units below next */
+     char *out_path;
+ } ckpt_t;
+
+@@ -1596,6 +1744,7 @@
+             continue;
+         }
+         u64 *field = NULL;
++        u128 *count = NULL;
+         const char *val = NULL;
+         int idx = 0;
+         bool hex = false;
+@@ -1608,23 +1757,20 @@
+         } else if (!strncmp(line, "output_hash ", 12)) {
+             idx = 5, val = line + 12, field = &ck->out_hash, hex = true;
+         } else if (!strncmp(line, "positions ", 10)) {
+-            seen[6]++;
+-            if (!parse_u128_dec(line + 10, &ck->pos))
+-                die("--resume: %s: bad value on line %d: %.60s", C.checkpoint, nline, line);
+-            continue;
++            idx = 6, val = line + 10, count = &ck->pos;
+         } else if (!strncmp(line, "survivors ", 10)) {
+-            idx = 7, val = line + 10, field = &ck->surv;
++            idx = 7, val = line + 10, count = &ck->surv;
+         } else if (!strncmp(line, "prp ", 4)) {
+-            idx = 8, val = line + 4, field = &ck->prp;
++            idx = 8, val = line + 4, count = &ck->prp;
+         } else if (!strncmp(line, "candidates ", 11)) {
+-            idx = 9, val = line + 11, field = &ck->cand;
++            idx = 9, val = line + 11, count = &ck->cand;
+         } else if (!strncmp(line, "hits ", 5)) {
+-            idx = 10, val = line + 5, field = &ck->hits;
++            idx = 10, val = line + 5, count = &ck->hits;
+         } else {
+             die("--resume: %s: unexpected line %d: %.60s", C.checkpoint, nline, line);
+         }
+         seen[idx]++;
+-        if (!(hex ? parse_hex64(val, field) : parse_u64_dec(val, field)))
++        if (!(count ? parse_u128_dec(val, count) : hex ? parse_hex64(val, field) : parse_u64_dec(val, field)))
+             die("--resume: %s: bad value on line %d: %.60s", C.checkpoint, nline, line);
+     }
+     for (int i = 0; i < NFIELD; i++)
+@@ -1649,6 +1795,17 @@
+     return !strcmp(str, "\n");
+ }
+
++/* True for a header line of this sweep, whichever version of the program
++ * wrote it: "# <name> <version>" and then the rest of g_head. */
++static bool is_head(const char *line)
++{
++    const char *intro = "# " V10_NAME " ";
++    const size_t n = strlen(intro);
++    if (strncmp(line, intro, n) || strncmp(g_head, intro, n)) return false;
++    const char *a = strchr(line + n, ' '), *b = strchr(g_head + n, ' ');
++    return a && b && !strncmp(a, b, strlen(b));
++}
++
+ /* Resuming into the output the checkpoint was written with (open as fd, size
+  * bytes): the part the checkpoint vouches for must be unchanged, and what the
+  * stopped run wrote after it (finds of units that run again) is moved to a
+@@ -1684,14 +1841,23 @@
+             die("--resume: %s has an unreadable line after the checkpoint; nothing was changed", C.output);
+         memcpy(line, tail + at, len);
+         line[len] = 0;
+-        if (!is_record(line, g_eng.tup->name) && strncmp(line, g_head, strlen(g_head))
+-            && strncmp(line, done, strlen(done)))
++        if (!is_record(line, g_eng.tup->name) && !is_head(line) && strncmp(line, done, strlen(done)))
+             die("--resume: %s has a line after the checkpoint that this sweep did not write:\n  %s"
+                 "nothing was changed; resume with another --output file", C.output, line);
+         at += len;
+     }
+-    char *side = xsprintf("%s.after-checkpoint-%ld", C.output, (long)time(NULL));
+-    const int sfd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0644);
++    /* A new file, never an existing one: two resumes within a second, or a
++     * file of that name from elsewhere, get a numbered name. */
++    const long stamp = (long)time(NULL);
++    char *side = NULL;
++    int sfd = -1;
++    for (int n = 0; sfd < 0 && n < 1000; n++) {
++        free(side);
++        side = n ? xsprintf("%s.after-checkpoint-%ld.%d", C.output, stamp, n)
++                 : xsprintf("%s.after-checkpoint-%ld", C.output, stamp);
++        sfd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0644);
++        if (sfd < 0 && errno != EEXIST) break;
++    }
+     bool ok = sfd >= 0;
+     for (size_t at = 0; ok && at < tn;) {
+         const ssize_t put = write(sfd, tail + at, tn - at);
+@@ -1707,6 +1873,19 @@
+         printf("Resume: moved the last %zu bytes of %s, written after the checkpoint, to %s\n", tn, C.output, side);
+     free(side);
+     free(tail);
++}
++
++/* The finds need a file of their own. Shared with this program's stdout or
++ * stderr the two would mix, and a console opened without append mode would
++ * overwrite finds. */
++static void refuse_console(const struct stat *out)
++{
++    for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO; fd++) {
++        struct stat con;
++        if (fstat(fd, &con) == 0 && S_ISREG(con.st_mode) && con.st_dev == out->st_dev && con.st_ino == out->st_ino)
++            die("--output %s is also this program's %s: give the finds a file of their own", C.output,
++                fd == STDOUT_FILENO ? "stdout" : "stderr");
++    }
+ }
+
+ /* Opens the output. A checkpointed sweep needs a regular file under its own
+@@ -1720,6 +1899,7 @@
+         struct stat st;
+         g_out_regular = fstat(fileno(g_out), &st) == 0 && S_ISREG(st.st_mode);
+         g_out_size = g_out_regular ? (u64)st.st_size : 0;
++        if (g_out_regular) refuse_console(&st);
+         return;
+     }
+     struct stat lst, st, sc;
+@@ -1738,6 +1918,7 @@
+             errno == ELOOP ? " (a checkpointed sweep needs the file's own name, not a link)" : "");
+     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+         die("--output %s: a checkpointed sweep needs a regular file", C.output);
++    refuse_console(&st);
+     if (flock(fd, LOCK_EX | LOCK_NB) != 0) die("--output %s is in use by another run", C.output);
+     g_out_path = canonical_path(C.output);
+     char *pc = canonical_path(C.checkpoint);
+@@ -1828,7 +2009,7 @@
+                " | cand %" PRIu64 " | hits %" PRIu64 " | %.0fs\n",
+                units, qrate, irate, surv, prps, cands, found, elapsed);
+     }
+-    fflush(stdout);
++    if (fflush(stdout) != 0 || ferror(stdout)) io_fail_text("cannot write to stdout");
+ }
+
+ static void gpu_print_times(double wall);
+@@ -1880,7 +2061,7 @@
+ {
+     u64 units, surv, prps, cands;
+     double qp;
+-    char dec[40];
++    char dec[5][40];
+     totals(&units, &qp, &surv, &prps, &cands);
+     const range_t *R = &g_ranges[0];
+     const double e = elapsed > 0 ? elapsed : 1e-9;
+@@ -1903,13 +2084,13 @@
+     const int put =
+         printf("EXHAUSTED%s device=%d pattern=%s bits=%d prefix=%s lane=%u/%u lo=%s hi=%s covered=%s lattice=%u# "
+                "sieve=%u first_unit=%" PRIu64 " end_unit=%" PRIu64 " total_units=%" PRIu64 " units=%" PRIu64
+-               " resumed_units=%" PRIu64 " positions=%s survivors=%" PRIu64
+-               " prp=%" PRIu64 " candidates=%" PRIu64 " hits=%" PRIu64
++               " resumed_units=%" PRIu64 " positions=%s survivors=%s prp=%s candidates=%s hits=%s"
+                " elapsed_s=%.6f positions_s=%.6g integers_s=%.6g\n",
+                C.sieve_only ? "-SIEVE-ONLY" : "", g_device, g_eng.tup->name, R->bits, C.prefix ? C.prefix : "-",
+                C.lane, C.lanes, lo, hi, cov, g_eng.lat_max, g_eng.sieve_limit, g_first_unit, g_total_units,
+-               R->nunits, units, g_resume_from - g_first_unit, u128_dec(all.pos, dec), all.surv, all.prp, all.cand,
+-               all.hits, elapsed, qp / e, ints / e);
++               R->nunits, units, g_resume_from - g_first_unit, u128_dec(all.pos, dec[0]), u128_dec(all.surv, dec[1]),
++               u128_dec(all.prp, dec[2]), u128_dec(all.cand, dec[3]), u128_dec(all.hits, dec[4]), elapsed, qp / e,
++               ints / e);
+     free(lo);
+     free(hi);
+     free(cov);
+@@ -1922,6 +2103,10 @@
+  * an output or checkpoint write failed; the success marker is withheld then. */
+ static bool finish_run(double elapsed, bool complete)
+ {
++    /* Each of the last writes gets a --stall-timeout of its own: the sync of
++     * a large output to a slow disk is not a hang. */
++    alive();
++    g_watch.fetch_add(1);
+     tally_t done;
+     memset(&done, 0, sizeof done);
+     if (C.sequential) {
+@@ -1933,7 +2118,9 @@
+         drop_pending();
+     }
+     if (atomic_load(&g_io_failed)) complete = false;
++    alive();
+     print_summary(elapsed, complete);
++    alive();
+     bool ok = !atomic_load(&g_io_failed);
+     u64 bytes = 0, hash = 0;
+     if (ok && g_out) {
+@@ -1944,6 +2131,7 @@
+             io_fail_text("the output file was changed by another program");
+             ok = false;
+         }
++        ok = ok && out_check_place();
+         bytes = g_out_size;
+         hash = g_out_hash;
+         pthread_mutex_unlock(&g_out_lock);
+@@ -1953,7 +2141,9 @@
+         g_out = NULL;
+     }
+     ok = ok && !atomic_load(&g_io_failed);
++    alive();
+     if (ok && C.checkpoint) ok = write_checkpoint(done, bytes, hash);
++    alive();
+     if (!ok) printf("NOT COMPLETE: a write failed (see the error above); the checkpoint keeps the last safe state\n");
+     /* The certificate goes last, and counts only if stdout took it and
+      * everything before it. After a failure here a --resume prints it. */
+@@ -1963,6 +2153,7 @@
+                         C.checkpoint ? "; run it again with --resume" : "");
+         ok = false;
+     }
++    g_watch.fetch_sub(1);
+     return ok;
+ }
+
+@@ -3658,34 +3849,32 @@
+         if (pthread_create(&g_workers[i].thread, NULL, i == 0 ? gpu_driver : gpu_analyst, &g_workers[i]) != 0)
+             fail("cannot start thread %d", i);
+     }
+-    double t0 = now_sec(), last_report = t0, last_ckpt = t0, last_move = t0;
+-    u64 moved = g_progress.load();
++    double t0 = now_sec(), last_report = t0, last_ckpt = t0;
++    alive();
++    g_watch.fetch_add(1);                   /* the guard thread is the watchdog */
+     while (atomic_load(&g_running) > 0) {
+         sleep_sec(0.05);
++        g_beat.fetch_add(1, std::memory_order_relaxed);
+         double t = now_sec();
+-        /* Watchdog. Batches take milliseconds to seconds; when none ends and
+-         * no candidate is analysed for this long, a GPU call hangs. Failing
+-         * loses nothing (the checkpoint is safe) and lets a scheduler retry. */
+-        const u64 now_moved = g_progress.load(std::memory_order_relaxed);
+-        if (now_moved != moved) {
+-            moved = now_moved;
+-            last_move = t;
+-        } else if (C.stall_timeout > 0 && t - last_move > C.stall_timeout) {
+-            fail("no progress for %.0f s (--stall-timeout): the GPU or its driver seems to hang. "
+-                 "The checkpoint keeps the last safe state", t - last_move);
+-        }
+         if (g_signal && !atomic_load(&g_stop)) {
+             atomic_store(&g_stop, true);
+             if (!g_collect) fprintf(stderr, "\nstopping (signal); finishing current units...\n");
+         }
+         if (C.time_limit > 0 && t - t0 >= C.time_limit) atomic_store(&g_stop, true);
+-        if (!C.quiet && !g_collect && C.report > 0 && t - last_report >= C.report) {
++        /* A closed stdout ends the run now, not at its first find or at the
++         * end. A status line is left out when it would block: only finds and
++         * the certificate may wait for a reader. */
++        const int console = g_collect ? 1 : stdout_state();
++        if (console < 0 && !atomic_load(&g_io_failed))
++            io_fail_text("stdout was closed: it carries the finds and the certificate");
++        if (!C.quiet && !g_collect && C.report > 0 && t - last_report >= C.report && console > 0) {
+             print_status(t - t0);
+             last_report = t;
+         }
+         if (C.sequential) sweep_tick(t, &last_ckpt);
+     }
+     for (int i = 0; i < g_nworkers; i++) pthread_join(g_workers[i].thread, NULL);
++    g_watch.fetch_sub(1);
+     return C.sequential && sweep_low_water() >= g_total_units;
+ }
+
+@@ -4521,7 +4710,8 @@
+         "  --resume                continue the sweep of --checkpoint FILE; required when\n"
+         "                          FILE exists\n"
+         "  --ckpt-interval SECS    checkpoint period                                  [60]\n"
+-        "  --stall-timeout SECS    fail (status 4) when no batch finishes for SECS; 0 = never [600]\n"
++        "  --stall-timeout SECS    fail (status 4) when no batch finishes, or a write does\n"
++        "                          not return, for SECS; 0 = never                    [600]\n"
+         "  --time SECS             stop after SECS (both modes); also --max-time\n"
+         "  --seed N                hunt random seed, decimal (printed at start)      [random]\n"
+         "  --uniform-bands         hunt: pick bands with equal probability (default: by width)\n"
+@@ -4559,8 +4749,10 @@
+         "\n"
+         "Exit status: 0 finished, or stopped by --time or a signal (then no EXHAUSTED\n"
+         "line; resume it); 2 arguments or files refused; 3 a write failed, stdout\n"
+-        "included; 4 GPU or internal failure, or no progress (--stall-timeout). After 3\n"
+-        "and 4 the checkpoint is the last safe state and --resume continues from it.\n",
++        "included, or the output file lost its name; 4 GPU or internal failure, or no\n"
++        "progress (--stall-timeout: a GPU call or a write that does not return, a\n"
++        "stdout that nobody reads). After 3 and 4 the checkpoint is the last safe\n"
++        "state and --resume continues from it.\n",
+         V10_NAME, V10_VERSION, V10_NAME, V10_NAME);
+ }
+
+@@ -4705,6 +4897,14 @@
+
+ int main(int argc, char **argv)
+ {
++    pthread_t guard;
++    if (pthread_create(&guard, NULL, guard_main, NULL) == 0) {
++        pthread_detach(guard);
++        g_guard_on.store(true);
++    }
++    /* Without a descriptor 1 or 2 the next file this process opens would become its console. */
++    if (fcntl(STDERR_FILENO, F_GETFL) < 0) _exit(3);
++    if (fcntl(STDOUT_FILENO, F_GETFL) < 0) stdout_die();
+     if (GMP_NUMB_BITS != 64 || sizeof(unsigned long) != 8) die("needs 64-bit GMP limbs and 64-bit long");
+     init_primes();
+
+@@ -4819,6 +5019,8 @@
+         return run_validate(validate, window_bits);
+     }
+
++    /* A search: a closed stdout is a write error from the first line on, not a death by SIGPIPE. */
++    signal(SIGPIPE, SIG_IGN);
+     if (!C.pattern) die("give a --pattern (for example --pattern KT18_P0); see --help");
+     C.pat = pattern_or_die(C.pattern);
+     if (C.sequential == hunt)
+@@ -4859,12 +5061,14 @@
+         if (same) die("--output and --checkpoint name the same file");
+     }
+
++    if (stdout_state() < 0) stdout_die();
+     const double t_setup = now_sec();
+     setup_search();
+     if (!C.quiet) {
+         print_setup();
+         printf("Setup: %.3f s\n\n", now_sec() - t_setup);
+     }
++    if (fflush(stdout) != 0 || ferror(stdout) || stdout_state() < 0) stdout_die();
+
+     ckpt_t ck;
+     memset(&ck, 0, sizeof ck);
+@@ -4926,7 +5130,6 @@
+     sigemptyset(&sa.sa_mask);
+     sigaction(SIGINT, &sa, NULL);
+     sigaction(SIGTERM, &sa, NULL);
+-    signal(SIGPIPE, SIG_IGN);               /* a closed stdout is a write error, not a death */
+
+     if (C.sequential) {
+         if (C.resume) {
+@@ -4945,6 +5148,9 @@
+     double t0 = now_sec();
+     bool complete = run_workers();
+     const bool ok = finish_run(now_sec() - t0, complete);
++    /* Everything is written. Should the GPU teardown or an exit handler hang,
++     * the guard ends the process with this status after half a minute. */
++    end_arm(ok ? 0 : 3, 30.0);
+     free(ck.out_path);
+     free(g_out_path);
+     free(g_head);
+--- a/tests/test_cuda_v10.py
++++ b/tests/test_cuda_v10.py
+@@ -10,7 +10,9 @@
+      Eratosthenes in this script; both make the GPU lists grow on the selected device;
+   4. the 28 November and 4 November KT18_P0 prefixes, as one run and as lanes;
+   5. sweeps stopped by --time, SIGINT and SIGKILL, killed before the first periodic
+-     checkpoint, failed and stalled on purpose, and resumed; refused restarts;
++     checkpoint, failed and stalled on purpose, and resumed; refused restarts; an output
++     file renamed or removed under the run; a stdout that is closed, goes away or is
++     never read; a process suspended for longer than the stall timeout;
+   6. a hunt, its finds checked by a Miller-Rabin test in Python;
+   7. command lines that must be refused, stdout that cannot be written;
+   8. the independent recount in Python (tests/test_v10_independent.py);
+@@ -35,6 +37,7 @@
+ BINARY = root / "src/cuda/kt_filter_v10"
+ V9 = root / "src/cuda/kt_filter_v9"
+ COUNTS = ("positions", "survivors", "prp", "candidates", "hits")
++LONG = 4 * 3600         # seconds: no child of this script runs longer, so a hang ends the test
+ MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53)
+
+
+@@ -118,7 +121,8 @@
+     offsets = catalog()
+
+     def run(*options, binary=BINARY, show=False):
+-        proc = subprocess.run([binary, *device, *options], cwd=root, stdout=subprocess.PIPE, text=True, check=True)
++        proc = subprocess.run([binary, *device, *options], cwd=root, stdout=subprocess.PIPE, text=True, check=True,
++                              timeout=LONG)
+         if show:
+             print(proc.stdout, end="")
+         return proc.stdout.splitlines()
+@@ -173,7 +177,7 @@
+     def grown(*options, dev=device):
+         """As sweep(), not quiet: also how many batches ran again with larger lists."""
+         proc = subprocess.run([BINARY, *dev, *options, "--sequential", "--report", "0"], cwd=root,
+-                              stdout=subprocess.PIPE, text=True, check=True)
++                              stdout=subprocess.PIPE, text=True, check=True, timeout=LONG)
+         out = proc.stdout.splitlines()
+         again = [line for line in out if line.startswith("GPU: busy")]
+         if not out[-1].startswith("EXHAUSTED ") or len(again) != 1:
+@@ -250,6 +254,7 @@
+         ref_hits = [line for line in (tmp / "ref.txt").read_text().splitlines() if line.startswith("HIT ")]
+         if len(ref_hits) != int(ref["hits"]) or len(ref_hits) < 100:
+             raise RuntimeError("reference sweep")
++        bound = 300 + 60 * seconds          # for one run of this sweep, small batches and a slow GPU included
+
+         def hit_lines(path):
+             """The HIT lines of a sweep's file. Anything but them and the run's own comment
+@@ -259,21 +264,27 @@
+                 raise RuntimeError(f"{path.name}: a line that is neither a find nor a run header")
+             return [line for line in lines if line.startswith("HIT ")]
+
+-        def launch(name, args_, stop=None, sweep_args=None):
++        def launch(name, args_, stop=None, sweep_args=None, within=None, checkpointed=True):
+             """One run of the sweep into <name>.txt with <name>.ckpt. stop(process, checkpoint)
+-            may end it and returns the exit status it then expects. Returns (status, stdout
++            may end it and returns the exit status it then expects. The run must end within
++            `within` seconds, or it is killed and the test fails. Returns (status, stdout
+             lines, stderr text, seconds)."""
+             output, checkpoint = tmp / f"{name}.txt", tmp / f"{name}.ckpt"
+-            command = [BINARY, *device, *(sweep_args or common), "-o", str(output), "--checkpoint", str(checkpoint),
+-                       *(["--resume"] if checkpoint.exists() else []), *args_]
++            command = [BINARY, *device, *(sweep_args or common), "-o", str(output),
++                       *(["--checkpoint", str(checkpoint)] if checkpointed else []),
++                       *(["--resume"] if checkpointed and checkpoint.exists() else []), *args_]
+             t0 = time.time()
+             # stdout goes to a file: nobody reads a pipe while this script waits for the
+             # checkpoint, and a full pipe would hold the run at its first HIT lines.
+             with open(tmp / f"{name}.log", "w", encoding="utf-8") as log, \
+                     open(tmp / f"{name}.err", "w", encoding="utf-8") as err:
+                 with subprocess.Popen(command, cwd=root, stdout=log, stderr=err) as proc:
+-                    expect = stop(proc, checkpoint) if stop else None
+-                    status = proc.wait()
++                    try:
++                        expect = stop(proc, checkpoint) if stop else None
++                        status = proc.wait(timeout=within or bound)
++                    except BaseException:
++                        proc.kill()             # also when the run outlives its bound
++                        raise
+             if expect is not None and status != expect:
+                 raise RuntimeError(f"{name}: exit status {status} after a stop that gives {expect}")
+             return (status, (tmp / f"{name}.log").read_text(encoding="utf-8").splitlines(),
+@@ -307,16 +318,31 @@
+                     raise RuntimeError(f"{name}: exit status {status} after a stop by --time")
+             finish(name)
+
+-        def after_checkpoint(proc, checkpoint, sig, minimum=0):
+-            """Sends sig once the checkpoint is new and the output has `minimum` bytes."""
++        def advanced(checkpoint):
++            """True when the checkpoint records finished units and finds: a resume from it
++            does not start the sweep again."""
++            try:
++                text = checkpoint.read_text(encoding="utf-8")
++            except OSError:
++                return False
++            unit, size = re.search(r"^next_unit (\d+)$", text, re.M), re.search(r"^output_bytes (\d+)$", text, re.M)
++            return bool(unit and size) and int(unit.group(1)) > 0 and int(size.group(1)) >= 300
++
++        def after_checkpoint(proc, checkpoint, sig, minimum=0, past_start=False):
++            """Sends sig (or calls it with the process) once the checkpoint is new and the
++            output has `minimum` bytes; past_start: once the checkpoint is past the start
++            of the sweep. Returns the exit status the run then ends with."""
+             deadline = time.time() + 60
+             output = checkpoint.with_suffix(".txt")
+             before = checkpoint.stat().st_mtime_ns if checkpoint.exists() else None
+             while proc.poll() is None and time.time() < deadline:
+                 now = checkpoint.stat().st_mtime_ns if checkpoint.exists() else None
+-                if now is not None and now != before and output.exists() and output.stat().st_size >= minimum:
++                if (now is not None and now != before and output.exists() and output.stat().st_size >= minimum
++                        and (not past_start or advanced(checkpoint))):
+                     time.sleep(0 if minimum else seconds / 8)
+                     if proc.poll() is None:
++                        if callable(sig):
++                            return sig(proc)
+                         proc.send_signal(sig)
+                         return -sig if sig == signal.SIGKILL else 0
+                     break
+@@ -332,14 +358,113 @@
+         # A failure in the GPU driver thread, and a GPU call that never returns: the process
+         # must end by itself with status 4, certify nothing and leave a checkpoint to resume.
+         small = ["--ckpt-interval", "0.2", "--batch-units", str(max(1, int(ref["total_units"]) // 400))]
+-        status, out, err, took = launch("fault", [*small, "--test-fault", "die@60"])
++        status, out, err, took = launch("fault", [*small, "--test-fault", "die@60"], within=60)
+         if status != 4 or took > 30 or "test fault" not in err or any(line.startswith("EXHAUSTED") for line in out):
+             raise RuntimeError(f"an injected failure gave status {status} after {took:.0f} s")
+-        status, out, err, took = launch("fault", [*small, "--test-fault", "stall@60", "--stall-timeout", "2"])
++        status, out, err, took = launch("fault", [*small, "--test-fault", "stall@60", "--stall-timeout", "2"], within=60)
+         if status != 4 or took > 30 or "no progress" not in err or any(line.startswith("EXHAUSTED") for line in out):
+             raise RuntimeError(f"an injected stall gave status {status} after {took:.0f} s")
+         finish("fault")
++
++        # The output file is renamed and an empty one put in its place while the sweep runs.
++        # The run would go on writing to the renamed file: it must stop with status 3 and
++        # certify nothing. With the file back under its name the sweep resumes to the result.
++        def replace_output(proc, how):
++            path = tmp / f"{how}.txt"
++            if how == "gone":
++                path.unlink()
++            else:
++                path.rename(tmp / f"{how}.away")
++                path.touch()
++            return 3
++        fast = ["--ckpt-interval", "0.2"]
++        for how in ("moved", "gone"):
++            status, out, err, _ = launch(how, fast, lambda proc, checkpoint: after_checkpoint(
++                proc, checkpoint, lambda p: replace_output(p, how), minimum=300, past_start=True))
++            if "renamed, removed or replaced" not in err or any(line.startswith("EXHAUSTED") for line in out):
++                raise RuntimeError(f"{how}: a sweep whose output file lost its name must stop without a certificate")
++        (tmp / "moved.txt").unlink()
++        (tmp / "moved.away").rename(tmp / "moved.txt")
++        finish("moved")
++        # The removed file cannot come back: the resume finds less than the checkpoint recorded.
++        proc = subprocess.run([BINARY, *device, *common, "-o", str(tmp / "gone.txt"), "--checkpoint",
++                               str(tmp / "gone.ckpt"), "--resume"], cwd=root, capture_output=True, text=True, timeout=bound)
++        if proc.returncode != 2 or "fewer than" not in proc.stderr:
++            raise RuntimeError("a resume without the output file that the checkpoint recorded was not refused")
++        # The same without a checkpoint: the check is made before the certificate.
++        def replace_plain(proc, checkpoint):
++            deadline = time.time() + 60
++            while proc.poll() is None and time.time() < deadline:
++                if (tmp / "plain.txt").exists() and (tmp / "plain.txt").stat().st_size >= 300:
++                    return replace_output(proc, "plain")
++                time.sleep(0.01)
++            raise RuntimeError("the plain sweep wrote no find before it could be disturbed")
++        status, out, err, _ = launch("plain", [], replace_plain, checkpointed=False)
++        if "renamed, removed or replaced" not in err or any(line.startswith("EXHAUSTED") for line in out):
++            raise RuntimeError("a sweep without a checkpoint certified an output file that lost its name")
++
++        # stdout carries the finds and the certificate. Closed before the start: status 3 and
++        # no files. A reader that goes away: status 3. A reader that never reads: the run
++        # must not hang; the watchdog ends it with status 4. Both resume to the result.
++        def piped(name, extra, then):
++            """A run of the sweep whose stdout is a pipe. This script reads it until the
++            checkpoint is past the start of the sweep; then(process) says what happens to
++            the pipe. Returns (status, stderr text, seconds from then on)."""
++            output, checkpoint = tmp / f"{name}.txt", tmp / f"{name}.ckpt"
++            command = [BINARY, *device, *common, "-o", str(output), "--checkpoint", str(checkpoint), *extra]
++            with open(tmp / f"{name}.err", "w", encoding="utf-8") as err:
++                proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=err)
++                try:
++                    deadline = time.time() + 60
++                    while not advanced(checkpoint):
++                        if not proc.stdout.readline() or time.time() > deadline:
++                            raise RuntimeError(f"{name}: the sweep ended, or wrote no checkpoint, too early")
++                    t0 = time.time()
++                    then(proc)
++                    status = proc.wait(timeout=60)
++                except BaseException:
++                    proc.kill()
++                    raise
++                finally:
++                    if not proc.stdout.closed:
++                        proc.stdout.close()
++            return status, (tmp / f"{name}.err").read_text(encoding="utf-8"), time.time() - t0
+
++        for name in ("shut", "nofd"):           # a pipe that has no reader; no descriptor 1 at all
++            command = [BINARY, *device, *common, "-o", str(tmp / f"{name}.txt"), "--checkpoint", str(tmp / f"{name}.ckpt")]
++            if name == "shut":
++                r, w = os.pipe()
++                os.close(r)
++                proc = subprocess.run(command, cwd=root, stdout=w, stderr=subprocess.PIPE, text=True, timeout=60)
++                os.close(w)
++            else:
++                proc = subprocess.run(command, cwd=root, stderr=subprocess.PIPE, text=True, timeout=60,
++                                      preexec_fn=lambda: os.close(1))
++            if proc.returncode != 3 or "stdout is closed" not in proc.stderr or list(tmp.glob(f"{name}.*")):
++                raise RuntimeError(f"a stdout closed before the start ({name}) gave status {proc.returncode}")
++
++        status, err, took = piped("left", fast, lambda proc: proc.stdout.close())
++        if status != 3 or "stdout" not in err:
++            raise RuntimeError(f"a stdout whose reader went away gave status {status} after {took:.0f} s")
++        finish("left")
++        status, err, took = piped("unread", [*fast, "--stall-timeout", "2"], lambda proc: None)
++        if status != 4 or took > 30 or "no progress" not in err:
++            raise RuntimeError(f"a stdout that nobody reads gave status {status} after {took:.0f} s")
++        finish("unread")
++
++        # A process that is suspended does not run, and that is not a stall: stopped for
++        # twice the stall timeout and continued, the sweep finishes as if nothing happened.
++        def suspend(proc):
++            proc.send_signal(signal.SIGSTOP)
++            time.sleep(4)
++            proc.send_signal(signal.SIGCONT)
++            return 0
++        status, out, err, _ = launch("paused", [*fast, "--stall-timeout", "2"],
++                                     lambda proc, checkpoint: after_checkpoint(proc, checkpoint, suspend))
++        if (not out or not out[-1].startswith("EXHAUSTED ") or hit_lines(tmp / "paused.txt") != ref_hits
++                or any(fields(out[-1])[key] != ref[key] for key in COUNTS)):
++            raise RuntimeError(f"a suspended sweep did not finish with the reference result: {err[-300:]}")
++
+         # Killed before the first periodic checkpoint (60 s by default), with finds already in
+         # the file: the checkpoint written at the start lets --resume continue, and a new
+         # start on the same files is refused, with and without the checkpoint.
+@@ -356,22 +481,49 @@
+             if proc.returncode != 2 or ("--resume" if keep_checkpoint else "not empty") not in proc.stderr:
+                 raise RuntimeError("a new start over the files of a killed sweep was not refused")
+             (tmp / "early.ckpt").write_bytes(saved)
++        # The killed run could have been an earlier version: its header after the checkpoint
++        # names that version, and the resume must still know the line as its own sweep's.
++        head, rest = (tmp / "early.txt").read_bytes().split(b"\n", 1)
++        older = re.sub(rb"^# kt_filter_v10 \S+ ", b"# kt_filter_v10 10.1 ", head)
++        if older == head and b" 10.1 " not in head:
++            raise RuntimeError("the output of the killed sweep does not start with a header")
++        (tmp / "early.txt").write_bytes(older + b"\n" + rest)
+         finish("early", sweep_args=early, want=early_ref, want_hits=hit_lines(tmp / "early_ref.txt"), from_start=True)
+
+-        # Positions are counted in 128 bits: a checkpoint that holds more than 2^64 of them,
+-        # as one lane of a 95-bit band would, is read and reported exactly.
++        # The counts of a sweep are kept in 128 bits: a checkpoint that holds more than 2^64
++        # positions, as one lane of a 95-bit band would, and more than 2^64 of the other
++        # counts, as a long sweep for a small k would, is read and reported exactly.
+         body = (tmp / "sigint.ckpt").read_text(encoding="utf-8").rsplit("check ", 1)[0]
+-        many = (1 << 64) + 12345
+-        body = re.sub(r"^positions \d+$", f"positions {many}", body, flags=re.M)
++        many = {key: (5 - i << 64) + 12345 * (5 - i) for i, key in enumerate(COUNTS)}
++        for key, value in many.items():
++            body, n = re.subn(rf"^{key} \d+$", f"{key} {value}", body, flags=re.M)
++            if n != 1:
++                raise RuntimeError(f"the checkpoint has no line for {key}")
+         (tmp / "sigint.ckpt").write_text(f"{body}check {fnv1a(body.encode()):016x}\n", encoding="utf-8")
+         status, out, err, _ = launch("sigint", [])
+-        if status != 0 or not out or fields(out[-1]).get("positions") != str(many):
+-            raise RuntimeError("a position count above 2^64 was not carried through a checkpoint")
++        if status != 0 or not out or any(fields(out[-1]).get(key) != str(value) for key, value in many.items()):
++            raise RuntimeError("counts above 2^64 were not carried through a checkpoint")
+
++        # Lines that the stopped run wrote after its checkpoint are moved to a side file named
++        # after the second. Names that are taken must not stop the resume or be written over.
++        with open(tmp / "sigkill.txt", "ab") as f:
++            f.write(b"HIT pattern=KT9_P0 base=1\n")             # as a find of a unit that will run again
++        now = int(time.time())
++        for second in range(now, now + 20):
++            (tmp / f"sigkill.txt.after-checkpoint-{second}").touch()
++        before = {path: path.read_bytes() for path in tmp.glob("sigkill.txt.after-checkpoint-*")}
++        status, out, err, _ = launch("sigkill", [])
++        after = {path: path.read_bytes() for path in tmp.glob("sigkill.txt.after-checkpoint-*")}
++        new = [path for path in after if path not in before]
++        if (status != 0 or not out or not out[-1].startswith("EXHAUSTED ") or hit_lines(tmp / "sigkill.txt") != ref_hits
++                or any(after[path] != data for path, data in before.items())
++                or len(new) != 1 or after[new[0]] != b"HIT pattern=KT9_P0 base=1\n"):
++            raise RuntimeError(f"a resume with taken side-file names failed (status {status}): {err[-300:]}")
++
+         def refused(name, *more, sweep_args=None):
+             return subprocess.run([BINARY, *device, *(sweep_args or common), "-o", str(tmp / f"{name}.txt"),
+                                    "--checkpoint", str(tmp / f"{name}.ckpt"), *more], cwd=root, capture_output=True,
+-                                  text=True)
++                                  text=True, timeout=bound)
+
+         # A second run on a checkpoint that exists, without --resume, must be refused.
+         proc = refused("time")
+@@ -389,11 +541,21 @@
+         proc = refused("time", "--resume")
+         if proc.returncode != 2 or "do not match" not in proc.stderr or (tmp / "time.txt").read_bytes() != data:
+             raise RuntimeError("a resume into a changed output file was not refused")
++        # The finds need a file of their own: not the one that stdout goes to.
++        for extra in ([], ["--checkpoint", str(tmp / "same.ckpt")]):
++            with open(tmp / "same.txt", "w") as same:
++                proc = subprocess.run([BINARY, *device, *common, "-o", str(tmp / "same.txt"), *extra], cwd=root,
++                                      stdout=same, stderr=subprocess.PIPE, text=True, timeout=bound)
++            if proc.returncode != 2 or "also this program's stdout" not in proc.stderr:
++                raise RuntimeError("an output file that is also stdout was not refused")
+         print(f"PASS stopped sweeps resume to the uninterrupted result ({len(ref_hits)} tuplets, the same HIT "
+               "lines in the same order, the same counts): 3 stops each by --time, SIGINT and SIGKILL; an injected "
+               "failure and a stall (status 4); a kill before the first periodic checkpoint; refused restarts")
++        print("PASS an output file renamed or removed under the run stops it with status 3; a stdout that is "
++              "closed or whose reader leaves gives status 3, one that nobody reads status 4; a suspended run is "
++              "not a stall; counts above 2^64 and taken side-file names pass a resume")
+
+-    # 6. A hunt: every find is a tuplet of the band by this script's own test.    # 6. A hunt: every find is a tuplet of the band by this script's own test.
++    # 6. A hunt: every find is a tuplet of the band by this script's own test.
+     out = run("--pattern", "KT9_P0", "--bits", "66", "--hunt", "--time", "3", "--seed", "7", "--quiet")
+     hits = [int(fields(line)["base"]) for line in out if line.startswith("HIT ")]
+     if len(hits) < 100 or not all(1 << 65 <= hit < 1 << 66 and is_tuplet("KT9_P0", hit) for hit in hits):

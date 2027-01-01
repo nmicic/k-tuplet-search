@@ -1,12 +1,13 @@
-# HOWTO — GPU k-Tuplet Search (kt_filter_v8)
+# Legacy CUDA v8 and v5 searches
 
-`kt_filter_v8` is the production GPU engine for searching large prime k-tuplets.
-It uses a staged CUDA filter cascade (wheel → L2/ext-L2 → line-sieve → Fermat-2)
-followed by host-side BPSW proving. The practical record-search examples focus
-on k ∈ {19, 20, 21}; k ≥ 22 is exploratory frontier search.
+For new searches use the [CUDA v10.1 guide](src/cuda/V10.md).
+For bounded wheel searches see [CUDA v9](src/cuda/V9.md). The commands
+below reproduce the earlier v8 searches, including random sampling,
+prefix lanes and the v8 checkpoint format.
 
-`kt_filter_v5` is the oracle engine used for cross-checking correctness.
-Both are built from `src/cuda/`.
+The v8 filter runs a wheel, two small-prime masks, a line sieve and
+a base-2 Fermat test. GMP checks probable primality on the host.
+The older v5 engine provides an independent wheel lookup for comparison.
 
 ---
 
@@ -27,9 +28,8 @@ Both are built from `src/cuda/`.
 git clone https://github.com/nmicic/k-tuplet-search.git
 cd k-tuplet-search/src/cuda
 
-make kt_filter_v8          # production engine
+make kt_filter_v8          # legacy wheel engine
 make kt_filter_v5          # oracle / correctness reference
-make clean
 ```
 
 **Override GPU architecture** (default is sm_120 for RTX 5090 / Blackwell):

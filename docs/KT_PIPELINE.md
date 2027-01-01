@@ -1,19 +1,18 @@
-# KT Search Pipeline
+# Legacy v8 pipeline
 
-Status: current implementation overview. Older phase labels in commit history
-refer to development milestones; the production GPU and CPU paths are now
-implemented.
+See [From individual starts to a lattice sieve](ALGORITHM.md) for the
+v5, v8, v9 and v10.1 comparison. This page describes v8 only.
 
 ## Overview
 
-The pipeline mirrors the filter-then-prove architecture from
+The pipeline mirrors the filter-then-verify architecture from
 `cunningham-chain-search/`, adapted to additive k-tuplet shifts.
 
 1. Resolve an admissible pattern `B = {b_0, ..., b_{k-1}}`.
 2. Build admissible wheel offsets modulo the selected primorial or wheel expression.
 3. Sweep candidate bases through the CUDA forbidden-residue cascade.
-4. Prove surviving candidates on the host with GMP/BPSW for all `n + b_i`.
-5. Persist confirmed hits to JSONL and optional user output files.
+4. Use GMP probable-prime checks on the host for all `n + b_i`.
+5. Persist probable-prime hits to JSONL and optional user output files.
 
 The speed comes from avoiding expensive primality work for almost all
 candidates.
@@ -44,7 +43,7 @@ Implemented in:
 | Pattern catalog | `src/common/ktuplet_pattern.c` | 97 engine patterns across `k=3..28` |
 | Wheel builder | `src/cuda/kt_wheel.c` | Supports production wheels through `47#` and quotient expressions such as `47#/31/17` |
 | GPU filter | `src/cuda/kt_filter_v8.cu` | L2, ext-L2, line-sieve, Fermat-2 stages |
-| Host prover | `src/common/kt_verify.c` + GMP | Verifies every member of a survivor |
+| Host verifier | `src/common/kt_verify.c` + GMP | Verifies every member of a survivor |
 | Record loader | `src/cuda/kt_records.c` | Reads `known/records.json` and `tools/records_manifest.tsv` |
 | Persistence | `src/cuda/kt_novel_record.c` | fsync'd `novel_records*.jsonl` output |
 | CPU reference | `src/cpu/kt_gmp_v1.c` | Slower independent engine for low-volume checks |

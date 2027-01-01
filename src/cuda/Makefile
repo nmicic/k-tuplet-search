@@ -1,16 +1,22 @@
 # Copyright (c) 2026 Nenad Mićić <nenad@micic.be>
 # SPDX-License-Identifier: Apache-2.0
-# kt_filter Makefile — two production engines:
-#   kt_filter_v5  (oracle / CPU-era GPU port, streams + Barrett mod)
-#   kt_filter_v8  (main search engine, wheel-offset 2-D launch + multi-module)
+# kt_filter Makefile
+#   kt_filter_v5  (legacy integer-by-integer search)
+#   kt_filter_v8  (legacy 2-D wheel-offset launch)
+#   kt_filter_v9  (bounded sequential hybrid search)
+#   kt_filter_v10 (lattice sieve: long lines, stamped masks, checkpointed sweeps)
 #
 # Build from src/cuda/:
-#   make kt_filter_v8          # production binary
+#   make                      # CUDA v10.1
+#   make kt_filter_v8          # legacy wheel search
+#   make kt_filter_v9          # 64-tile hybrid, bounded sequential searches
+#   make kt_filter_v10         # lattice sieve, sweeps with checkpoints and hunts
 #   make kt_filter_v5          # oracle binary
-#   make test                  # build v8 + run --test + external smokes
+#   make test                  # CUDA v10.1 suite
+#   make test-v8               # legacy self-test and feature checks
 #   make clean
 
-NVCC      ?= /usr/local/cuda-13.2/bin/nvcc
+NVCC      ?= $(or $(shell command -v nvcc 2>/dev/null),$(wildcard /usr/local/cuda-13.2/bin/nvcc),nvcc)
 NVCC_ARCH ?= sm_120
 CC        ?= cc
 GP        ?= gp
@@ -34,11 +40,14 @@ CFLAGS    := -O3 -std=c11 -Wall -Wextra -I$(COMMON_DIR) -I.
 
 LDLIBS    := -lgmp
 
-# Production engine sources
+# Engine sources
 TARGET_V5 := kt_filter_v5
 CU_SRC_V5 := kt_filter_v5.cu
 TARGET_V8 := kt_filter_v8
 CU_SRC_V8 := kt_filter_v8.cu
+TARGET_V9 := kt_filter_v9
+V9_HEADERS := kt_v9_kernel.cuh kt_v9_records.h $(wildcard ../cpu/v9/*.h)
+TARGET_V10 := kt_filter_v10
 
 # Shared object modules
 PAT_SRC   := $(COMMON_DIR)/ktuplet_pattern.c
@@ -89,9 +98,9 @@ F1_BAKED_HDR := kt_filter_v5_f1_baked.h
 # An explicit NVCC_FLAGS_EXTRA env var appends after these.
 KT_V8_BASELINE_FLAGS := -Xptxas -v -maxrregcount=48 -DKT_LB_BLOCKS=6
 
-.PHONY: all clean check-syntax canonical-hashes test test-features kt_filter_v5 kt_filter_v8
+.PHONY: all clean check-syntax canonical-hashes test test-features test-v8 test-v9 test-v9-independent test-v10 kt_filter_v5 kt_filter_v8
 
-all: $(TARGET_V8)
+all: $(TARGET_V10)
 
 $(PAT_OBJ): $(PAT_SRC) $(COMMON_DIR)/ktuplet_pattern.h
 	$(CC) $(CFLAGS) -c $(PAT_SRC) -o $(PAT_OBJ)
@@ -134,18 +143,36 @@ $(TARGET_V5): NVCC_FLAGS_EXTRA ?= -Xptxas -v -maxrregcount=48 -DKT_LB_BLOCKS=6
 $(TARGET_V5): $(CU_SRC_V5) $(PAT_OBJ) $(WHEEL_OBJ) $(WHEEL_HDR) $(VERIFY_OBJ) $(JSON_OBJ)
 	$(NVCC) $(NVCCFLAGS) $(NVCC_FLAGS_EXTRA) $(CU_SRC_V5) $(PAT_OBJ) $(WHEEL_OBJ) $(VERIFY_OBJ) $(JSON_OBJ) $(LDLIBS) -o $(TARGET_V5)
 
-# kt_filter_v8: main search engine (wheel-offset 2-D launch, multi-module).
+# kt_filter_v8: legacy search engine (wheel-offset 2-D launch, multi-module).
 $(TARGET_V8): $(CU_SRC_V8) $(F1_BAKED_HDR) $(PAT_OBJ) $(WHEEL_OBJ) $(WHEEL_HDR) $(VERIFY_OBJ) $(JSON_OBJ) $(LANES_OBJ) $(LANES_HDR) $(CKPT_OBJ) $(CKPT_HDR) $(NOVEL_OBJ) $(NOVEL_HDR) $(RECORDS_OBJ) $(RECORDS_HDR) $(CLI_OBJ) $(CLI_HDR) $(SIGNAL_OBJ) $(SIGNAL_HDR) $(REPORTER_OBJ) $(REPORTER_HDR) $(TESTS_OBJ) $(TESTS_HDR)
 	$(NVCC) $(NVCCFLAGS) $(KT_V8_BASELINE_FLAGS) $(NVCC_FLAGS_EXTRA) $(CU_SRC_V8) $(PAT_OBJ) $(WHEEL_OBJ) $(VERIFY_OBJ) $(JSON_OBJ) $(LANES_OBJ) $(CKPT_OBJ) $(NOVEL_OBJ) $(RECORDS_OBJ) $(CLI_OBJ) $(SIGNAL_OBJ) $(REPORTER_OBJ) $(TESTS_OBJ) $(LDLIBS) -o $(TARGET_V8)
+
+$(TARGET_V9): kt_filter_v9.cu $(V9_HEADERS) $(PAT_OBJ) $(WHEEL_OBJ) $(WHEEL_HDR) $(VERIFY_OBJ) $(VERIFY_HDR)
+	$(NVCC) $(NVCCFLAGS) -I../cpu/v9 -Xptxas -v $(NVCC_FLAGS_EXTRA) $< $(PAT_OBJ) $(WHEEL_OBJ) $(VERIFY_OBJ) $(LDLIBS) -o $@
+
+test-v9: $(TARGET_V9)
+	python3 ../../tests/test_cuda_v9.py $(V9_TEST_FLAGS)
+
+test-v9-independent: $(TARGET_V9)
+	python3 ../../tests/test_v9_independent.py --gpu-device $(or $(GPU_ID),0)
+
+# kt_filter_v10: one translation unit plus the shared pattern table and verifier.
+$(TARGET_V10): kt_filter_v10.cu $(PAT_OBJ) $(VERIFY_OBJ) $(VERIFY_HDR)
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -O3 $(NVCC_FLAGS_EXTRA) $< $(PAT_OBJ) $(VERIFY_OBJ) $(LDLIBS) -lpthread -o $@
+
+test-v10: $(TARGET_V10)
+	python3 ../../tests/test_cuda_v10.py $(V10_TEST_FLAGS)
 
 check-syntax:
 	@echo "check-syntax: nvcc-only build; no local stub yet (nvcc required)"
 
-# Run embedded unit tests + external feature smokes.
-test: $(TARGET_V8) test-features
+test: test-v10
+
+# v8 embedded unit tests and external feature checks.
+test-v8: $(TARGET_V8) test-features
 	./$(TARGET_V8) --test
 
-# Stand-alone target: run only the external smokes (assumes binary already built).
+# Run only the v8 external checks.
 test-features: $(TARGET_V8)
 	KT_BIN=$(abspath $(TARGET_V8)) bash ../../tests/test_features_actually_run.sh
 
@@ -154,7 +181,7 @@ canonical-hashes:
 	$(GP) -q -f --default parisizemax=4G --default parisize=512M ../../tools/dump_wheel_canonical_hash.gp
 
 clean:
-	rm -f $(TARGET_V5) $(TARGET_V8) \
+	rm -f $(TARGET_V5) $(TARGET_V8) $(TARGET_V9) $(TARGET_V10) \
 	      $(PAT_OBJ) $(WHEEL_OBJ) $(VERIFY_OBJ) $(JSON_OBJ) \
 	      $(LANES_OBJ) $(CKPT_OBJ) $(NOVEL_OBJ) $(RECORDS_OBJ) \
 	      $(CLI_OBJ) $(SIGNAL_OBJ) $(REPORTER_OBJ) $(TESTS_OBJ) *.o
